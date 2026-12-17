@@ -35,6 +35,7 @@ import { realignSbatchBlocks, fillMissingModuleVersions, createSbatchStreamFilte
 import { cleanAnswer, createCitationStreamFilter } from "./citations.mjs";
 import { createBreakStreamFilter } from "./breaks.mjs";
 import { noAnswerReply } from "./fallback.mjs";
+import { queryEvent, logQuery } from "./queryLog.mjs";
 
 const EMBED_MODEL = "@cf/baai/bge-m3";
 const RERANK_MODEL = "@cf/baai/bge-reranker-base";
@@ -136,6 +137,10 @@ export default {
       return env.ASSETS.fetch(request);
     } catch (err) {
       console.error(err);
+      if (path.startsWith("/api/") || path.startsWith("/mcp")) {
+        // Body already consumed, so no question text: this only counts errors per route.
+        logQuery(env, queryEvent({ route: path.startsWith("/mcp") ? "mcp" : path.slice(5), outcome: "error", request }));
+      }
       return withCors(json({ error: String(err.message || err) }, 500));
     }
   },
@@ -239,7 +244,11 @@ async function retrieve(env, query, topK = CONTEXT_K, rerankQuery = query, apply
 
   // Glossary hits first: rerankScore 1 sorts them ahead and clears MIN_RERANK_SCORE outright.
   // App hits are already folded into vectorSources above, ranked on merit against their own page.
-  return [...pinnedHits, ...vectorSources].slice(0, topK);
+  const out = [...pinnedHits, ...vectorSources].slice(0, topK);
+  // Best score before the MIN_RERANK_SCORE floor, for the query log: a refusal
+  // usually returns [], and the near-miss score is what tunes the threshold.
+  out.bestRawScore = pinnedHits.length ? 1 : ranked[0]?.rerankScore;
+  return out;
 }
 
 function buildContext(sources) {
@@ -374,8 +383,8 @@ async function junkKind(question) {
   return hits.length ? null : kind;
 }
 
-// All pre-retrieval shortcuts, in priority order. Returns canned reply text,
-// or null to carry on with normal retrieval.
+// All pre-retrieval shortcuts, in priority order. Returns { kind, text } (kind
+// is logged as outcome "shortcut:<kind>"), or null to carry on with retrieval.
 //  1. Pasted secrets -- first, and never overridden: the text must not reach Workers AI.
 //  2. "Is Mahuika down?" -- answered from the live status page (statusShortcut.mjs).
 //  3. Junk / human / identity / rude (junk.mjs), overridable by a known app/term name.
@@ -383,18 +392,19 @@ async function junkKind(question) {
 //     history). After status/junk on purpose: a repeated "is mahuika down?"
 //     should re-check live status, and a repeated "hi" just gets the greeting.
 async function shortcutReply(question, history = []) {
-  if (containsSecret(question)) return SECRET_REPLY;
+  if (containsSecret(question)) return { kind: "secret", text: SECRET_REPLY };
   const statusQ = classifyStatusQuestion(question);
   if (statusQ) {
     const reply = statusReply(await fetchStatusSummary(), statusQ);
-    if (reply) return reply;
+    if (reply) return { kind: "status", text: reply };
   }
   const junk = await junkKind(question);
-  if (junk) return junkReply(junk);
-  return isRepeatQuestion(question, history) ? REPEAT_REPLY : null;
+  if (junk) return { kind: junk, text: junkReply(junk) };
+  return isRepeatQuestion(question, history) ? { kind: "repeat", text: REPEAT_REPLY } : null;
 }
 
 async function handleChat(request, env) {
+  const startedAt = Date.now();
   if (request.method !== "POST") return json({ error: "POST only" }, 405);
   if (!checkAuth(request, env)) return json({ error: "unauthorized" }, 401);
   const { question, history: rawHistory = [] } = await request.json();
@@ -402,15 +412,17 @@ async function handleChat(request, env) {
   // The client replays history every turn, so a secret pasted earlier would
   // otherwise reach the LLM on every later question. Drop those turns.
   const history = rawHistory.filter((m) => !containsSecret(m?.content));
+  const log = (outcome, sources) => logQuery(env, queryEvent({ route: "chat", question, outcome, sources, followup: history.length > 0, request, startedAt }));
 
   const shortcut = await shortcutReply(question, history);
   if (shortcut) {
+    log(`shortcut:${shortcut.kind}`);
     const encoder = new TextEncoder();
     const sse = (obj) => encoder.encode(`data: ${JSON.stringify(obj)}\n\n`);
     return sseResponse(new ReadableStream({
       start(controller) {
         controller.enqueue(sse({ type: "sources", sources: [] }));
-        controller.enqueue(sse({ type: "token", text: shortcut }));
+        controller.enqueue(sse({ type: "token", text: shortcut.text }));
         controller.enqueue(sse({ type: "done" }));
         controller.close();
       },
@@ -429,6 +441,7 @@ async function handleChat(request, env) {
   const sse = (obj) => encoder.encode(`data: ${JSON.stringify(obj)}\n\n`);
 
   if (!confident) {
+    log("refused", sources);
     const quote = relevantStatusQuote(status, retrievalQuery);
     const fallback = noAnswerReply({ quote, status }); // random variant, see fallback.mjs
     const body = new ReadableStream({
@@ -494,6 +507,7 @@ async function handleChat(request, env) {
       if (!answered) await sbatchFilter.push(EMPTY_ANSWER);
       sbatchFilter.flush();
       breakFilter.flush();
+      log(answered ? "answered" : "empty", sources); // after the stream, so latencyMs covers the whole answer
       controller.enqueue(sse({ type: "done" }));
       controller.close();
     },
@@ -503,11 +517,13 @@ async function handleChat(request, env) {
 
 /* --------------------------- /api/search -------------------------- */
 async function handleSearch(request, env) {
+  const startedAt = Date.now();
   if (request.method !== "POST") return json({ error: "POST only" }, 405);
   if (!checkAuth(request, env)) return json({ error: "unauthorized" }, 401);
   const { query, topK = 8 } = await request.json();
   if (!query?.trim()) return json({ error: "query required" }, 400);
   const results = await retrieve(env, query, Math.min(topK, 20), query, false);
+  logQuery(env, queryEvent({ route: "search", question: query, outcome: results.length ? "results" : "empty", sources: results, request, startedAt }));
   return json({ results });
 }
 
@@ -587,8 +603,11 @@ async function handleMcp(request, env) {
       return reply({ tools: MCP_TOOLS });
     case "tools/call":
       try {
-        return reply(await callTool(env, msg.params.name, msg.params.arguments || {}));
+        return reply(await callTool(env, msg.params.name, msg.params.arguments || {}, request));
       } catch (e) {
+        const args = msg.params?.arguments || {};
+        const tool = String(msg.params?.name ?? "unknown").replace(/_nesi_docs?$/, "");
+        logQuery(env, queryEvent({ route: `mcp:${tool}`, question: args.question ?? args.query, outcome: "error", request }));
         return reply({ content: [{ type: "text", text: `Error: ${e.message}` }], isError: true });
       }
     default:
@@ -596,9 +615,12 @@ async function handleMcp(request, env) {
   }
 }
 
-async function callTool(env, name, args) {
+async function callTool(env, name, args, request) {
+  const startedAt = Date.now();
+  const log = (route, question, outcome, sources) => logQuery(env, queryEvent({ route, question, outcome, sources, request, startedAt }));
   if (name === "search_nesi_docs") {
     const results = await retrieve(env, args.query, Math.min(args.topK || 6, 20));
+    log("mcp:search", args.query, results.length ? "results" : "empty", results);
     const text = results.length
       ? results.map((r, i) => `[${i + 1}] ${r.title} — ${r.heading}\nURL: ${r.url}\n${r.path ? `Path: ${r.path}\n` : ""}Relevance: ${r.rerankScore?.toFixed(3)}\n\n${r.text}`).join("\n\n====\n\n")
       : "No relevant documentation found.";
@@ -606,9 +628,13 @@ async function callTool(env, name, args) {
   }
   if (name === "ask_nesi_docs") {
     const shortcut = await shortcutReply(String(args.question ?? ""));
-    if (shortcut) return { content: [{ type: "text", text: shortcut }] };
+    if (shortcut) {
+      log("mcp:ask", args.question, `shortcut:${shortcut.kind}`);
+      return { content: [{ type: "text", text: shortcut.text }] };
+    }
     const [sources, status] = await Promise.all([retrieve(env, args.question), fetchStatus()]);
     if (!isConfidentResponse(sources, MIN_RERANK_SCORE)) {
+      log("mcp:ask", args.question, "refused", sources);
       const quote = relevantStatusQuote(status, args.question);
       const note = quote
         ? ` There is a live status update that might be relevant: "${quote}" (see status.nesi.org.nz).`
@@ -631,6 +657,7 @@ async function callTool(env, name, args) {
     // content is null when the model returns only reasoning.
     const cleaned = cleanAnswer(text ?? "");
     const answer = cleaned ? realignSbatchBlocks(await fillMissingModuleVersions(cleaned)) : EMPTY_ANSWER;
+    log("mcp:ask", args.question, cleaned ? "answered" : "empty", sources);
     return { content: [{ type: "text", text: `${answer}\n\nSources:\n${cites}` }] };
   }
   if (name === "read_nesi_doc") {
