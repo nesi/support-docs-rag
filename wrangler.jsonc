@@ -42,6 +42,14 @@
 			}
 		}
 	],
+	// Query log for trends (90 days, SQL API). Dataset is created on first write.
+	// Column layout: see src/queryLog.mjs toDataPoint().
+	"analytics_engine_datasets": [
+		{
+			"binding": "QUERY_LOG",
+			"dataset": "nesi_docs_queries"
+		}
+	],
 	"observability": {
 		"enabled": true
 	}

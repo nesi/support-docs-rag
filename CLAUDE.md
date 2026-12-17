@@ -63,6 +63,13 @@ Stale vectors are deleted on each ingest, so a clean rebuild (`vectorize delete`
 - **Bindings** (`wrangler.jsonc`): `AI` (Workers AI), `VECTORIZE` (index `nesi-docs`), `ASSETS` (`./public`).
 - **Tuning knobs** (constants top of `worker.js`): `RETRIEVE_K`, `CONTEXT_K`, `MIN_RERANK_SCORE` (refusal threshold — raise to hallucinate less, refuse more), `CHAT_MODEL`.
 - **Per-page relevance override**: a chunk's `metadata.boost` (from `search: boost: N` frontmatter, see chunker.mjs above) scales its `rerankScore` in `retrieve()` by `sqrt(boost)` — sqrt rather than a straight multiply so a hand-tuned outlier (`boost: 10`, `boost: 0.01`) can't single-handedly swing a chunk across `MIN_RERANK_SCORE`. Missing `boost` defaults to 1 (no-op).
+- **Query log** (`src/queryLog.mjs`): every chat/search/MCP request writes one JSON line to Workers Logs (`msg: "query"`, short retention, dashboard field search) and one data point to Analytics Engine dataset `nesi_docs_queries` (binding `QUERY_LOG`, 90 days, SQL API). Fields: route, outcome (`answered`/`empty`/`refused`/`shortcut:<kind>`/`results`/`error`), question, client (Origin host or `mcp`), country, top 3 source paths, topScore, latencyMs, followup. `shortcutReply()` returns `{ kind, text }` so the kind gets logged. Redaction: a question with a secret (`containsSecret()`) is logged as null, emails are masked, no IPs. `topScore` is the best rerank score before the `MIN_RERANK_SCORE` floor (`retrieve()` sets `bestRawScore` on its result), so refusals keep their near-miss score. Keep the blob/double order in `toDataPoint()` stable: SQL reads columns by position. Analytics Engine samples at volume: count with `SUM(_sample_interval)`, not `count()`. Doc gaps:
+  ```sql
+  SELECT blob3 AS question, SUM(_sample_interval) AS n FROM nesi_docs_queries
+  WHERE blob2 = 'refused' AND timestamp > NOW() - INTERVAL '30' DAY
+  GROUP BY question ORDER BY n DESC LIMIT 50
+  ```
+  Run with `curl https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/analytics_engine/sql -H "Authorization: Bearer $TOKEN" -d "<sql>"` (token needs Account Analytics Read).
 - **Auth**: two modes. Preferred — put Worker behind Cloudflare Access, leave `API_KEY` unset. Alternative — `wrangler secret put API_KEY`, then clients send `Authorization: Bearer <key>`. `checkAuth()` returns true when `API_KEY` unset.
 
 ## Conventions
